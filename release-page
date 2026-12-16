@@ -5,7 +5,7 @@ release-page service
 edit repo list in release-page.yml to create your own page.
 """
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, tzinfo, timedelta
+from datetime import datetime, tzinfo, timedelta, timezone
 import os
 import re
 
@@ -62,7 +62,7 @@ class _tz_dict(dict):
 _tzinfos = _tz_dict()
 
 def utcnow():
-    return datetime.utcnow().replace(tzinfo=_tzinfos[0])
+    return datetime.now(timezone.UTC).replace(tzinfo=_tzinfos[0])
 
 def commit_date(commit):
     """Return tz-aware datetime object from commit"""
@@ -270,7 +270,7 @@ if __name__ == '__main__':
     parse_command_line()
     
     with open(cfg_file) as f:
-        cfg = yaml.load(f)
+        cfg = yaml.safe_load(f)
 
     checker = ReleaseChecker(workdir=options.workdir, **cfg)
 

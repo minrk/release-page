@@ -1,4 +1,4 @@
-FROM python:3.5
+FROM python:3.15
 MAINTAINER benjaminrk@gmail.com
 
 EXPOSE 8888

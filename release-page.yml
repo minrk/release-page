@@ -1,8 +1,8 @@
 orgs:
-  - ipython
-  - jupyter
+  # - ipython
+  # - jupyter
   - jupyterhub
-  - jupyterlab
+  # - jupyterlab
 repos:
   - zeromq/pyzmq
 exclude_repos:
