@@ -4,26 +4,28 @@ release-page service
 
 edit repo list in release-page.yml to create your own page.
 """
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, tzinfo, timedelta, timezone
 import os
 import re
+from fnmatch import fnmatch
 
 import git
+import github
 from github import Github as GitHub # H!
 import yaml
 
 # webapp
 import jinja2
 from tornado.httpserver import HTTPServer
-from tornado.gen import coroutine
 from tornado.log import app_log
 from tornado.ioloop import IOLoop, PeriodicCallback
 from tornado.web import RequestHandler, Application
 
 join = os.path.join
 
-cfg_file = 'release-page.yml'
+cfg_file = 'release-page.yaml'
 
 # regex for `git-describe`
 describe_pat = re.compile(r'(.*?)(\-(\d+)\-g([0-9a-f]+))?$')
@@ -62,7 +64,7 @@ class _tz_dict(dict):
 _tzinfos = _tz_dict()
 
 def utcnow():
-    return datetime.now(timezone.UTC).replace(tzinfo=_tzinfos[0])
+    return datetime.now(timezone.utc).replace(tzinfo=_tzinfos[0])
 
 def commit_date(commit):
     """Return tz-aware datetime object from commit"""
@@ -137,7 +139,7 @@ def summarize_branch(repo, ref):
         # never released
         return None
     match = describe_pat.match(desc)
-    name = ref.name.split('/', 1)[1]
+    name = ref_name(ref)
     tagname = match.group(1)
     tag = repo.tags[tagname]
     scommits = match.group(3)
@@ -149,7 +151,7 @@ def summarize_branch(repo, ref):
         return dirty(repo, ref, tag, ncommits)
 
 
-def summary(project, workdir):
+def summary(project, workdir, exclude_branches):
     """Get the summary of a project on GitHub
     
     Parameters
@@ -175,11 +177,13 @@ def summary(project, workdir):
     # prune deleted remote branches
     r.git.remote('prune', *r.remotes)
     for ref in r.remote().refs:
-        if ref.name.endswith(('/HEAD', '/gh-pages')):
+        name = ref_name(ref)
+        if any(fnmatch(name, exclude) for exclude in exclude_branches):
+            app_log.debug("Excluding %s@%s", project, name)
             continue
         info = summarize_branch(r, ref)
         if not info:
-            app_log.warn("No info for %s:%s", repo_name(r), ref_name(ref))
+            app_log.warning("No info for %s:%s", repo_name(r), ref_name(ref))
         else:
             infos.append(info)
     infos = sorted(infos, key=lambda info: info['ref_date'], reverse=True)
@@ -188,14 +192,16 @@ def summary(project, workdir):
     return infos
 
 
-class ReleaseChecker(object):
-    def __init__(self, *, workdir='/tmp/release-page', orgs=None, exclude_repos=None, repos=None):
+class ReleaseChecker:
+    def __init__(self, *, workdir='/tmp/release-page', orgs=None, exclude_repos=None, repos=None, exclude_branches=None):
         self.workdir = workdir
         self.orgs = orgs or []
         self.exclude_repos = exclude_repos or []
         self.repos = repos or []
+        self.exclude_branches = exclude_branches or []
+        self.exclude_branches.append("HEAD")
 
-        self.gh = GitHub(os.getenv('GITHUB_API_TOKEN'))
+        self.gh = GitHub(auth=github.Auth.Token(os.getenv('GITHUB_API_TOKEN')))
         self.executor = ThreadPoolExecutor(2)
         self.data = {
             'projects': {},
@@ -206,12 +212,20 @@ class ReleaseChecker(object):
         for org in map(self.gh.get_organization, self.orgs):
             app_log.info("Updating repo list for %s", org.login)
             for repo in org.get_repos():
+                if repo.archived:
+                    app_log.debug("Skipping archived repo %s", repo.full_name)
+                    return
+                if repo.private:
+                    app_log.debug("Skipping private repo %s", repo.full_name)
+                    return
+                if repo.fork:
+                    app_log.debug("Skipping fork repo %s", repo.full_name)
+                    return
                 if repo.full_name in self.repos + self.exclude_repos:
                     app_log.debug("Skipping excluded repo %s", repo.full_name)
                     continue
                 else:
                     app_log.debug("Checking for tags in %s", repo.full_name)
-                    # check for tags
                     for tag in repo.get_tags():
                         if version_re.match(tag.name):
                             app_log.info("Adding %s to repo list", repo.full_name)
@@ -221,20 +235,23 @@ class ReleaseChecker(object):
                         app_log.info("No tags in %s", repo.full_name)
                         self.exclude_repos.append(repo.full_name)
 
-    @coroutine
-    def update_repo_list(self):
-        app_log.info("Updating repo list (rate limit: %i/%i)", *self.gh.rate_limiting)
-        yield self.executor.submit(self._update_repo_list)
-        app_log.info("Repo list updated (rate limit %i/%i)", *self.gh.rate_limiting)
+    async def update_repo_list(self):
+        rate = self.gh.current_rate_limits.rate
+        if rate is None:
+            self.gh.current_rate_limits.update()
+            rate = self.gh.current_rate_limits.rate
+        app_log.info("Updating repo list (rate limit: %i/%i)", rate.remaining, rate.limit)
+        await asyncio.wrap_future(self.executor.submit(self._update_repo_list))
+        rate = self.gh.current_rate_limits.rate
+        app_log.info("Repo list updated (rate limit %i/%i)", rate.remaining, rate.limit)
 
     def _update(self):
         for name in list(self.repos):
-            self.data['projects'][name] = summary(name, self.workdir)
+            self.data['projects'][name] = summary(name, self.workdir, self.exclude_branches)
 
-    @coroutine
-    def update(self):
+    async def update(self):
         app_log.info("Updating data")
-        yield self.executor.submit(self._update)
+        await asyncio.wrap_future(self.executor.submit(self._update))
         app_log.info("Data updated")
         self.data['date'] = utcnow()
 
@@ -282,15 +299,13 @@ if __name__ == '__main__':
 
     loop = IOLoop.instance()
     # schedule initial data load
-    @coroutine
-    def first_load():
+    async def first_load():
         # concurrent update & repo-list load,
         # so we can start cloning while we list repos on orgs
         futures = [ checker.update(), checker.update_repo_list() ]
-        for f in futures:
-            yield f
+        await asyncio.gather(*futures)
         # update repos one more time after loading the list
-        yield checker.update()
+        await checker.update()
     loop.add_callback(first_load)
     # and periodic updates
     PeriodicCallback(checker.update_repo_list, options.github_interval * 1e3).start()

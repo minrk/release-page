@@ -9,3 +9,7 @@ exclude_repos:
   # exclude repos that have tags that aren't releases
   - ipython/ipython-py3k
   - jupyter/jupyter-drive
+exclude_branches:
+  - pre-commit-*
+  - dependabot/*
+  - gh-pages
